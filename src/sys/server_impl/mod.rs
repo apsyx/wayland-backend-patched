@@ -1647,8 +1647,15 @@ unsafe extern "C" fn resource_dispatcher<D: 'static>(
     }
 
     match (created, ret) {
-        (Some((_, child_udata_ptr)), Some(child_data)) => unsafe {
-            (*child_udata_ptr).data = child_data;
+        (Some((child_id, child_udata_ptr)), Some(child_data)) => {
+            // The request handler may have triggered destruction of the child resource
+            // (e.g. via a protocol error that killed the client). In that case,
+            // resource_destructor already freed the ResourceUserData via Box::from_raw,
+            // so child_udata_ptr is dangling. Check the alive flag (which lives in a
+            // separate Arc and remains valid) before dereferencing.
+            if child_id.alive.load(Ordering::Acquire) {
+                unsafe { (*child_udata_ptr).data = child_data };
+            }
         },
         (Some((child_id, _)), None) => {
             // Accept a missing object data if a protocol error occurred (and the object is already dead)
@@ -1723,7 +1730,13 @@ impl<D> ObjectData<D> for UninitObjectData {
         _: ClientId,
         msg: Message<ObjectId, OwnedFd>,
     ) -> Option<Arc<dyn ObjectData<D>>> {
-        panic!("Received a message on an uninitialized object: {msg:?}");
+        // When a client disconnects, pending messages may still be dispatched.
+        // If a prior new_id request from the dead client was not initialized
+        // (because the handler returned None for the dead client), subsequent
+        // messages targeting that child object arrive here. Instead of panicking
+        // and bringing down the compositor, log and discard.
+        crate::log_error!("Received a message on an uninitialized object: {msg:?}");
+        None
     }
 
     #[cfg_attr(unstable_coverage, coverage(off))]
