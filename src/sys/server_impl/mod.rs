@@ -7,6 +7,7 @@ use std::{
         io::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
         net::UnixStream,
     },
+    ptr::NonNull,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -201,11 +202,11 @@ impl InnerObjectId {
         }
     }
 
-    pub fn as_ptr(&self) -> *mut wl_resource {
+    pub fn as_ptr(&self) -> Result<NonNull<wl_resource>, InvalidId> {
         if self.alive.load(Ordering::Acquire) {
-            self.ptr
+            NonNull::new(self.ptr).ok_or(InvalidId)
         } else {
-            std::ptr::null_mut()
+            Err(InvalidId)
         }
     }
 }
@@ -809,6 +810,11 @@ impl InnerHandle {
         self.state.lock().unwrap().global_info(id)
     }
 
+    #[cfg(feature = "libwayland_server_1_22")]
+    pub fn global_name(&self, global: InnerGlobalId, client: InnerClientId) -> Option<u32> {
+        self.state.lock().unwrap().global_name(global, client)
+    }
+
     /// Returns the handler which manages the visibility and notifies when a client has bound the global.
     pub fn get_global_handler<D: 'static>(
         &self,
@@ -833,6 +839,23 @@ impl InnerHandle {
 
     pub fn flush(&mut self, client: Option<ClientId>) -> std::io::Result<()> {
         self.state.lock().unwrap().flush(client)
+    }
+
+    #[cfg(feature = "libwayland_server_1_23")]
+    pub fn set_default_max_buffer_size(&self, max_buffer_size: usize) {
+        unsafe {
+            ffi_dispatch!(
+                wayland_server_handle(),
+                wl_display_set_default_max_buffer_size,
+                self.display_ptr(),
+                max_buffer_size
+            );
+        }
+    }
+
+    #[cfg(feature = "libwayland_server_1_23")]
+    pub fn set_client_max_buffer_size(&self, client: InnerClientId, max_buffer_size: usize) {
+        self.state.lock().unwrap().set_client_max_buffer_size(client, max_buffer_size)
     }
 
     pub fn display_ptr(&self) -> *mut wl_display {
@@ -870,8 +893,12 @@ pub(crate) trait ErasedState: downcast_rs::Downcast {
     fn post_error(&mut self, object_id: InnerObjectId, error_code: u32, message: CString);
     fn kill_client(&mut self, client_id: InnerClientId, reason: DisconnectReason);
     fn global_info(&self, id: InnerGlobalId) -> Result<GlobalInfo, InvalidId>;
+    #[cfg(feature = "libwayland_server_1_22")]
+    fn global_name(&self, global: InnerGlobalId, client: InnerClientId) -> Option<u32>;
     fn is_known_global(&self, global_ptr: *const wl_global) -> bool;
     fn flush(&mut self, client: Option<ClientId>) -> std::io::Result<()>;
+    #[cfg(feature = "libwayland_server_1_23")]
+    fn set_client_max_buffer_size(&mut self, client: InnerClientId, max_buffer_size: usize);
     fn display_ptr(&self) -> *mut wl_display;
 }
 
@@ -1243,6 +1270,27 @@ impl<D: 'static> ErasedState for State<D> {
         })
     }
 
+    #[cfg(feature = "libwayland_server_1_22")]
+    fn global_name(&self, global: InnerGlobalId, client: InnerClientId) -> Option<u32> {
+        if !global.alive.load(Ordering::Acquire) {
+            return None;
+        }
+
+        if !client.alive.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let name = unsafe {
+            ffi_dispatch!(wayland_server_handle(), wl_global_get_name, global.ptr, client.ptr)
+        };
+
+        if name == 0 {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
     fn is_known_global(&self, global_ptr: *const wl_global) -> bool {
         self.known_globals.iter().any(|ginfo| std::ptr::eq(ginfo.ptr, global_ptr))
     }
@@ -1274,6 +1322,20 @@ impl<D: 'static> ErasedState for State<D> {
             };
         }
         Ok(())
+    }
+
+    #[cfg(feature = "libwayland_server_1_23")]
+    fn set_client_max_buffer_size(&mut self, client: InnerClientId, max_buffer_size: usize) {
+        if client.alive.load(Ordering::Acquire) {
+            unsafe {
+                ffi_dispatch!(
+                    wayland_server_handle(),
+                    wl_client_set_max_buffer_size,
+                    client.ptr,
+                    max_buffer_size
+                )
+            }
+        }
     }
 
     fn display_ptr(&self) -> *mut wl_display {
@@ -1585,15 +1647,8 @@ unsafe extern "C" fn resource_dispatcher<D: 'static>(
     }
 
     match (created, ret) {
-        (Some((child_id, child_udata_ptr)), Some(child_data)) => {
-            // The request handler may have triggered destruction of the child resource
-            // (e.g. via a protocol error that killed the client). In that case,
-            // resource_destructor already freed the ResourceUserData via Box::from_raw,
-            // so child_udata_ptr is dangling. Check the alive flag (which lives in a
-            // separate Arc and remains valid) before dereferencing.
-            if child_id.alive.load(Ordering::Acquire) {
-                unsafe { (*child_udata_ptr).data = child_data };
-            }
+        (Some((_, child_udata_ptr)), Some(child_data)) => unsafe {
+            (*child_udata_ptr).data = child_data;
         },
         (Some((child_id, _)), None) => {
             // Accept a missing object data if a protocol error occurred (and the object is already dead)
@@ -1668,13 +1723,7 @@ impl<D> ObjectData<D> for UninitObjectData {
         _: ClientId,
         msg: Message<ObjectId, OwnedFd>,
     ) -> Option<Arc<dyn ObjectData<D>>> {
-        // When a client disconnects, pending messages may still be dispatched.
-        // If a prior new_id request from the dead client was not initialized
-        // (because the handler returned None for the dead client), subsequent
-        // messages targeting that child object arrive here. Instead of panicking
-        // and bringing down the compositor, log and discard.
-        crate::log_error!("Received a message on an uninitialized object: {msg:?}");
-        None
+        panic!("Received a message on an uninitialized object: {msg:?}");
     }
 
     #[cfg_attr(unstable_coverage, coverage(off))]
